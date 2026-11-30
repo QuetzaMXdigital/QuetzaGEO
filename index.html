@@ -51,7 +51,7 @@
         <div class="flex items-center gap-1.5">
           <span class="font-black tracking-wider text-sm text-white">QUETZA</span>
           <span class="font-black tracking-wider text-sm text-[#00f5d4]">GEO</span>
-          <span class="text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 font-mono">MAPA + QR</span>
+          <span id="geo-source-badge" class="text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 font-mono">HÍBRIDO</span>
         </div>
         <div class="flex items-center gap-1.5 mt-0.5">
           <span id="gps-dot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
@@ -192,6 +192,95 @@
       } catch (_) {}
     })();
 
+    // --- Motor GeoJSON Local (Respaldo Oficial de Colonias de El Salto) ---
+    const LocalElSaltoGeo = (() => {
+      let geoPromise = null;
+
+      function loadGeoJSON() {
+        if (!geoPromise) {
+          geoPromise = fetch('./elsalto_colonias.geojson', { cache: 'force-cache' })
+            .then((res) => (res.ok ? res.json() : null))
+            .catch(() => null);
+        }
+        return geoPromise;
+      }
+
+      // Algoritmo Ray-Casting para anillo GeoJSON [lon, lat]
+      function pointInRing(lon, lat, ring) {
+        let inside = false;
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const xi = ring[i][0], yi = ring[i][1];
+          const xj = ring[j][0], yj = ring[j][1];
+          const intersect = ((yi > lat) !== (yj > lat)) &&
+            (lon < ((xj - xi) * (lat - yi)) / ((yj - yi) || 1e-12) + xi);
+          if (intersect) inside = !inside;
+        }
+        return inside;
+      }
+
+      function pointInPolygonCoords(lon, lat, polyCoords) {
+        if (!polyCoords || !polyCoords.length) return false;
+        // Debe caer dentro del anillo exterior
+        if (!pointInRing(lon, lat, polyCoords[0])) return false;
+        // Y fuera de cualquier hueco interior
+        for (let h = 1; h < polyCoords.length; h++) {
+          if (pointInRing(lon, lat, polyCoords[h])) return false;
+        }
+        return true;
+      }
+
+      function formatTitleCase(str) {
+        if (!str) return '';
+        const lowerWords = new Set(['de', 'del', 'la', 'las', 'los', 'el', 'y', 'en']);
+        return str
+          .toLowerCase()
+          .split(/\s+/)
+          .map((w, idx) => (idx > 0 && lowerWords.has(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+          .join(' ');
+      }
+
+      async function findColonia(lat, lon) {
+        const data = await loadGeoJSON();
+        if (!data || !Array.isArray(data.features)) return null;
+
+        for (const feat of data.features) {
+          const geom = feat.geometry;
+          if (!geom) continue;
+          let matched = false;
+
+          if (geom.type === 'Polygon') {
+            matched = pointInPolygonCoords(lon, lat, geom.coordinates);
+          } else if (geom.type === 'MultiPolygon') {
+            for (const poly of geom.coordinates) {
+              if (pointInPolygonCoords(lon, lat, poly)) {
+                matched = true;
+                break;
+              }
+            }
+          }
+
+          if (matched) {
+            const p = feat.properties || {};
+            const rawName = p.NOMBRE || p.nombre || p.COLONIA || p.colonia || '';
+            const cp = p.CP || p.cp || '';
+            const cleanName = formatTitleCase(String(rawName).trim());
+            if (cleanName) {
+              return {
+                colonia: cleanName,
+                cp: String(cp).trim()
+              };
+            }
+          }
+        }
+        return null;
+      }
+
+      // Precargar en segundo plano sin bloquear el arranque
+      loadGeoJSON();
+
+      return { findColonia };
+    })();
+
     // --- Motor de Mini-Mapa Estático Web Mercator (100% Sin API Key: ArcGIS + OSM) ---
     const MiniMapEngine = (() => {
       const TILE_SIZE = 256;
@@ -210,7 +299,6 @@
         const wrappedX = ((tx % maxTile) + maxTile) % maxTile;
         if (ty < 0 || ty >= maxTile) return null;
 
-        // Servidores públicos libres sin API Key y con soporte CORS
         const urls = [
           `https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/${zoom}/${ty}/${wrappedX}`,
           `https://tile.openstreetmap.org/${zoom}/${wrappedX}/${ty}.png`,
@@ -254,7 +342,6 @@
         const offsetX = (xFloat - centerTileX) * TILE_SIZE;
         const offsetY = (yFloat - centerTileY) * TILE_SIZE;
 
-        // Cuadrícula 3x3 alrededor del punto exacto (768x768)
         const stitchCanvas = document.createElement('canvas');
         stitchCanvas.width = TILE_SIZE * 3;
         stitchCanvas.height = TILE_SIZE * 3;
@@ -305,7 +392,6 @@
             cropSize
           );
         } else {
-          // Respaldo vectorial táctico si el dispositivo está 100% sin red
           cCtx.fillStyle = '#0b1922';
           cCtx.fillRect(0, 0, cropSize, cropSize);
           cCtx.strokeStyle = 'rgba(0, 245, 212, 0.22)';
@@ -652,6 +738,7 @@
     const ctx = canvas.getContext('2d');
     const gpsDot = document.getElementById('gps-dot');
     const gpsStatus = document.getElementById('gps-status');
+    const geoSourceBadge = document.getElementById('geo-source-badge');
     const liveOverlayTime = document.getElementById('live-overlay-time');
     const liveOverlayAcc = document.getElementById('live-overlay-acc');
     const liveOverlayColonia = document.getElementById('live-overlay-colonia');
@@ -775,11 +862,16 @@
       return true;
     }
 
+    // --- Resolución Híbrida: 1) ArcGIS + OSM -> 2) Capa Local INE El Salto -> 3) Localidad + CP ---
     async function resolveColoniaAndMunicipio(lat, lon) {
       let colonia = '';
       let municipio = '';
       let estado = '';
+      let localidad = '';
+      let postalCode = '';
+      let sourceLabel = 'MAPA WEB';
 
+      // Nivel 1A: ArcGIS World Reverse Geocoding
       try {
         const arcUrl = `https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode?f=json&location=${lon},${lat}&langCode=es`;
         const arcRes = await fetch(arcUrl);
@@ -788,14 +880,18 @@
           const addr = arcData.address || {};
           municipio = (addr.City || addr.Subregion || '').replace(/^Municipio de\s+/i, '').trim();
           estado = (addr.Region || '').trim();
+          postalCode = (addr.Postal || '').trim();
 
           const arcCol = (addr.Neighborhood || addr.District || '').trim();
           if (isValidColonia(arcCol, municipio)) {
             colonia = arcCol;
+          } else if (arcCol) {
+            localidad = arcCol;
           }
         }
       } catch (_) {}
 
+      // Nivel 1B: OpenStreetMap Nominatim
       if (!colonia || !municipio) {
         try {
           const osmRes = await fetch(
@@ -812,6 +908,12 @@
             if (!estado) {
               estado = (a.state || '').trim();
             }
+            if (!postalCode && a.postcode) {
+              postalCode = String(a.postcode).trim();
+            }
+            if (!localidad) {
+              localidad = (a.village || a.town || a.suburb || '').trim();
+            }
 
             const candidates = [a.residential, a.neighbourhood, a.suburb, a.quarter, a.hamlet, a.city_district];
             for (const cand of candidates) {
@@ -824,10 +926,32 @@
         } catch (_) {}
       }
 
-      state.colonia = colonia || 'Colonia no catalogada en mapa';
+      // Nivel 2: Si los mapas en línea no tienen catalogada la colonia, consultar archivo oficial local de El Salto
+      if (!colonia) {
+        const localHit = await LocalElSaltoGeo.findColonia(lat, lon);
+        if (localHit && localHit.colonia) {
+          colonia = localHit.colonia;
+          if (!postalCode && localHit.cp) postalCode = localHit.cp;
+          if (!municipio) municipio = 'El Salto';
+          if (!estado) estado = 'Jalisco';
+          sourceLabel = 'INE EL SALTO';
+        }
+      }
+
+      // Nivel 3: Respaldo con Localidad + Código Postal si tampoco hay polígono local
+      if (!colonia) {
+        const baseLoc = (localidad && localidad.toLowerCase() !== municipio.toLowerCase())
+          ? localidad
+          : (municipio || 'Zona sin colonia');
+        colonia = postalCode ? `${baseLoc} (CP ${postalCode})` : baseLoc;
+        sourceLabel = 'LOCALIDAD';
+      }
+
+      state.colonia = colonia;
       state.municipio = [municipio, estado].filter(Boolean).join(', ') || 'Municipio no determinado';
       state.geoResolved = true;
 
+      geoSourceBadge.textContent = sourceLabel;
       liveOverlayColonia.textContent = state.colonia;
       liveOverlayMunicipio.textContent = state.municipio;
       evaluateShutterLock();
@@ -1010,7 +1134,6 @@
       ctx.restore();
     }
 
-    // --- Dibuja el Mini-Mapa con Pin de Ubicación en el Sello ---
     function drawMiniMapBox(ctx, mapCanvas, x, y, size) {
       ctx.save();
       drawRoundedRectPath(ctx, x, y, size, size, 12);
@@ -1026,7 +1149,6 @@
       const cx = x + size / 2;
       const cy = y + size / 2;
 
-      // Halo de precisión GPS alrededor del pin
       ctx.fillStyle = 'rgba(239, 68, 68, 0.22)';
       ctx.beginPath();
       ctx.arc(cx, cy, size * 0.16, 0, Math.PI * 2);
@@ -1035,13 +1157,11 @@
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Sombra del pin
       ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
       ctx.beginPath();
       ctx.ellipse(cx, cy + 2, 7, 3.5, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Pin de ubicación rojo de alto contraste con borde blanco
       const pinR = 11;
       const tipY = cy;
       const headY = cy - 22;
@@ -1058,13 +1178,11 @@
       ctx.strokeStyle = '#ffffff';
       ctx.stroke();
 
-      // Punto interior blanco del pin
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
       ctx.arc(cx, headY - 1, 4, 0, Math.PI * 2);
       ctx.fill();
 
-      // Cintilla inferior discreta dentro del mini-mapa
       const barH = 18;
       ctx.fillStyle = 'rgba(3, 7, 9, 0.78)';
       ctx.fillRect(x, y + size - barH, size, barH);
@@ -1076,7 +1194,6 @@
 
       ctx.restore();
 
-      // Borde exterior cian Quetza Geo
       ctx.save();
       drawRoundedRectPath(ctx, x, y, size, size, 12);
       ctx.strokeStyle = '#00f5d4';
@@ -1126,7 +1243,6 @@
       return lines;
     }
 
-    // --- Captura con Recorte Centrado 3:4 y Sello de 3 Columnas (Mini-Mapa | Datos | QR) ---
     async function captureAndStamp() {
       if (btnCapture.disabled || !video.videoWidth || !video.videoHeight) return;
 
@@ -1153,7 +1269,6 @@
         const width = isPortrait ? 900 : 1200;
         const height = isPortrait ? 1200 : 900;
 
-        // 1. Congelar imagen cruda recortada 3:4 y calcular SHA-256 original
         const rawCanvas = document.createElement('canvas');
         rawCanvas.width = width;
         rawCanvas.height = height;
@@ -1161,7 +1276,6 @@
 
         const sha256Original = await computeSHA256FromCanvas(rawCanvas);
 
-        // Asegurar mini-mapa actualizado para la coordenada exacta
         if (
           !state.cachedMapCanvas ||
           state.lastMapLat === null ||
@@ -1171,7 +1285,6 @@
           await updatePreloadedMiniMap(state.lat, state.lon);
         }
 
-        // 2. Metadatos exactos
         const uniqueId = generateUniqueId();
         const deviceDate = new Date();
         const serverDate = new Date(deviceDate.getTime() + state.serverOffsetMs);
@@ -1196,7 +1309,6 @@
           mapsUrl
         };
 
-        // 3. Renderizar foto final con distribución de 3 columnas en el sello inferior
         canvas.width = width;
         canvas.height = height;
         ctx.drawImage(rawCanvas, 0, 0, width, height);
@@ -1267,21 +1379,17 @@
         const bandHeight = contentHeight + pad * 1.5;
         const bandY = height - bandHeight;
 
-        // Fondo oscuro semitransparente + acento cian
         ctx.fillStyle = 'rgba(3, 7, 9, 0.87)';
         ctx.fillRect(0, bandY, width, bandHeight);
 
         ctx.fillStyle = '#00f5d4';
         ctx.fillRect(0, bandY, width, 4);
 
-        // Logo Quetza Geo en esquina superior izquierda
         drawBrandLogoOnPhoto(ctx, pad, pad, width);
 
-        // Columna 1 (Izquierda): Mini-Mapa con Pin de Ubicación
         const mapY = bandY + Math.round((bandHeight - mapSize) / 2);
         drawMiniMapBox(ctx, state.cachedMapCanvas, pad, mapY, mapSize);
 
-        // Columna 2 (Centro): Datos Forenses
         ctx.textBaseline = 'top';
         ctx.textAlign = 'left';
         let cursorY = bandY + Math.round((bandHeight - textBlockHeight) / 2);
@@ -1292,7 +1400,6 @@
           cursorY += item.step;
         });
 
-        // Columna 3 (Derecha): QR Verificador
         const qrPayload = [
           `QUETZA GEO`,
           `ID:${uniqueId}`,
@@ -1351,8 +1458,8 @@
 
       const file = new File([state.capturedBlob], state.capturedFilename, { type: 'image/jpeg' });
       const shareText = [
-        `🛡️ QUETZA GEO — Evidencia de Campo`,
-        `Fecha/Hora: ${r.deviceTimeStr} (Servidor: ${r.serverTimeStr})`,
+        `🛡️ *QUETZA GEO — Evidencia de Campo*`,
+        `📅 Fecha/Hora: ${r.deviceTimeStr} (Servidor: ${r.serverTimeStr})`,
         `🗺️ Mapa: ${r.mapsUrl}`
       ].join('\n');
 
