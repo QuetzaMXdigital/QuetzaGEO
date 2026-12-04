@@ -156,6 +156,15 @@
         Compartir Evidencia en WhatsApp
       </button>
 
+      <!-- Botón puente hacia TIKO (se muestra cuando la foto ya tiene su folio/ID generado) -->
+      <button id="btn-checar-en-tiko" type="button" onclick="abrirChecadorTiko()"
+        class="hidden w-full py-3 px-4 rounded-xl bg-[#052855] hover:bg-[#073775] border border-cyan-400/35 active:scale-[0.98] text-white font-bold text-sm flex items-center justify-center gap-2 shadow-md transition">
+        <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4 text-[#00f5d4]" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+        </svg>
+        <span>Checar asistencia en TIKO con este folio</span>
+      </button>
+
       <div class="grid grid-cols-2 gap-2">
         <button id="btn-download" type="button"
           class="py-2.5 px-4 rounded-xl bg-[#0c1820] hover:bg-[#132633] border border-cyan-500/25 active:scale-[0.98] text-cyan-200 font-semibold text-xs flex items-center justify-center gap-1.5 transition">
@@ -178,6 +187,23 @@
   </footer>
 
   <script>
+    // --- Puente de Conexión hacia TIKO Asistencia ---
+    let ultimoFolioQuetzaGeo = '';
+
+    function habilitarPuenteTiko(folioGenerado) {
+      ultimoFolioQuetzaGeo = (folioGenerado || '').trim();
+      const btnTiko = document.getElementById('btn-checar-en-tiko');
+      if (btnTiko && ultimoFolioQuetzaGeo) {
+        btnTiko.classList.remove('hidden');
+      }
+    }
+
+    function abrirChecadorTiko() {
+      if (!ultimoFolioQuetzaGeo) return;
+      const urlTiko = `https://tikochecker.netlify.app/?geo_ref=${encodeURIComponent(ultimoFolioQuetzaGeo)}`;
+      window.open(urlTiko, '_blank', 'noopener');
+    }
+
     // --- Precarga del Logo Oficial ---
     let safeBrandLogoImg = null;
     (async function preloadBrandLogo() {
@@ -205,7 +231,6 @@
         return geoPromise;
       }
 
-      // Algoritmo Ray-Casting para anillo GeoJSON [lon, lat]
       function pointInRing(lon, lat, ring) {
         let inside = false;
         for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
@@ -220,9 +245,7 @@
 
       function pointInPolygonCoords(lon, lat, polyCoords) {
         if (!polyCoords || !polyCoords.length) return false;
-        // Debe caer dentro del anillo exterior
         if (!pointInRing(lon, lat, polyCoords[0])) return false;
-        // Y fuera de cualquier hueco interior
         for (let h = 1; h < polyCoords.length; h++) {
           if (pointInRing(lon, lat, polyCoords[h])) return false;
         }
@@ -275,7 +298,6 @@
         return null;
       }
 
-      // Precargar en segundo plano sin bloquear el arranque
       loadGeoJSON();
 
       return { findColonia };
@@ -926,7 +948,7 @@
         } catch (_) {}
       }
 
-      // Nivel 2: Si los mapas en línea no tienen catalogada la colonia, consultar archivo oficial local de El Salto
+      // Nivel 2: Capa oficial local de El Salto (elsalto_colonias.geojson)
       if (!colonia) {
         const localHit = await LocalElSaltoGeo.findColonia(lat, lon);
         if (localHit && localHit.colonia) {
@@ -938,7 +960,7 @@
         }
       }
 
-      // Nivel 3: Respaldo con Localidad + Código Postal si tampoco hay polígono local
+      // Nivel 3: Respaldo con Localidad + Código Postal
       if (!colonia) {
         const baseLoc = (localidad && localidad.toLowerCase() !== municipio.toLowerCase())
           ? localidad
@@ -1438,6 +1460,7 @@
             captureControls.classList.add('hidden');
             previewContainer.classList.remove('hidden');
             shareControls.classList.remove('hidden');
+            habilitarPuenteTiko(uniqueId);
             evaluateShutterLock();
           },
           'image/jpeg',
@@ -1459,8 +1482,13 @@
       const file = new File([state.capturedBlob], state.capturedFilename, { type: 'image/jpeg' });
       const shareText = [
         `🛡️ *QUETZA GEO — Evidencia de Campo*`,
-        `📅 Fecha/Hora: ${r.deviceTimeStr} (Servidor: ${r.serverTimeStr})`,
-        `🗺️ Mapa: ${r.mapsUrl}`
+        `🆔 *ID:* ${r.uniqueId}`,
+        `🏘️ *Colonia:* ${r.coloniaStr}`,
+        `🏙️ *Municipio:* ${r.municipioStr}`,
+        `📅 *Fecha/Hora:* ${r.deviceTimeStr} (Servidor: ${r.serverTimeStr})`,
+        `🎯 *GPS:* ${r.coordsStr} (${r.accuracyStr})`,
+        `🔐 *SHA-256:* \`${r.sha256Original}\``,
+        `🗺️ *Mapa:* ${r.mapsUrl}`
       ].join('\n');
 
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -1495,6 +1523,9 @@
     document.getElementById('btn-retake').addEventListener('click', () => {
       state.capturedBlob = null;
       state.capturedRecord = null;
+      ultimoFolioQuetzaGeo = '';
+      const btnTiko = document.getElementById('btn-checar-en-tiko');
+      if (btnTiko) btnTiko.classList.add('hidden');
       previewContainer.classList.add('hidden');
       shareControls.classList.add('hidden');
       cameraContainer.classList.remove('hidden');
